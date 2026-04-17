@@ -1,0 +1,7 @@
+export * from './about'
+export { default as AboutDialogWithContent } from './about.vue'
+export * from './audio-input'
+export * from './background-picker'
+export { default as CharacterContextDialog } from './CharacterContextDialog.vue'
+export * from './onboarding'
+export * from './validation-details'

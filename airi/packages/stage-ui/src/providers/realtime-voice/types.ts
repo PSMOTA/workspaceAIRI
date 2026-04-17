@@ -24,6 +24,8 @@ export interface RealtimeVoiceProviderState {
   error: string | null
   audioLevel: number
   chunksSent: number
+  isConnected: boolean
+  bytesSent: number
 }
 
 export type RealtimeVoiceChunk = Int16Array

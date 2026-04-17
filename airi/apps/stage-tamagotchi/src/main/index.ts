@@ -1,0 +1,340 @@
+import { dirname } from 'node:path'
+import { env, platform, stderr, stdout } from 'node:process'
+import { fileURLToPath } from 'node:url'
+
+import messages from '@proj-airi/i18n/locales'
+
+import { electronApp, optimizer } from '@electron-toolkit/utils'
+import { Format, LogLevel, setGlobalFormat, setGlobalLogLevel, useLogg } from '@guiiai/logg'
+import { defineInvokeHandler } from '@moeru/eventa'
+import { createContext } from '@moeru/eventa/adapters/electron/main'
+import { initScreenCaptureForMain } from '@proj-airi/electron-screen-capture/main'
+import { app, ipcMain, session } from 'electron'
+import { createLoggLogger, injeca, lifecycle } from 'injeca'
+import { isLinux } from 'std-env'
+
+import icon from '../../resources/icon.png?asset'
+
+import { electronCaptionSyncDocking, electronCaptionToggleVisibility } from '../shared/eventa'
+import { openDebugger, setupDebugger } from './app/debugger'
+import { createGlobalAppConfig } from './configs/global'
+import { emitAppBeforeQuit, emitAppReady, emitAppWindowAllClosed } from './libs/bootkit/lifecycle'
+import { setElectronMainDirname } from './libs/electron/location'
+import { flushAllConfigs } from './libs/electron/persistence'
+import { createI18n } from './libs/i18n'
+import { createServerChannelService, setupServerChannel } from './services/airi/channel-server'
+import { createI18nService } from './services/airi/i18n'
+import { createMcpServersService, setupMcpStdioManager } from './services/airi/mcp-servers'
+import { setupPluginHost } from './services/airi/plugins'
+import { createMicToggleService } from './services/airi/shortcuts/mic-toggle'
+import { setupAutoUpdater } from './services/electron/auto-updater'
+import { createVisionService } from './services/electron/vision'
+import { createSensorsService } from './services/sensors'
+import { cleanupMicToggleShortcut } from './services/shortcuts/mic-toggle'
+import { setupTray } from './tray'
+import { setupAboutWindowReusable } from './windows/about'
+import { setupBeatSync } from './windows/beat-sync'
+import { setupCaptionWindowManager } from './windows/caption'
+import { setupChatWindowReusableFunc } from './windows/chat'
+import { setupDevtoolsWindow } from './windows/devtools'
+import { setupMainWindow } from './windows/main'
+import { setupNoticeWindowManager } from './windows/notice'
+import { setupOnboardingWindowManager } from './windows/onboarding'
+import { setupSettingsWindowReusableFunc } from './windows/settings'
+import { setupWidgetsWindowManager } from './windows/widgets'
+
+function installStreamErrorGuards() {
+  const guard = (error: NodeJS.ErrnoException) => {
+    // Ignore broken pipe style errors from detached/closed console streams.
+    if (error?.code === 'EPIPE' || error?.code === 'ERR_STREAM_DESTROYED') {
+      return
+    }
+
+    // NOTICE: Attaching an 'error' listener marks the error as handled.
+    // Re-throw unexpected stream errors so they still surface during development and crash reporting.
+    throw error
+  }
+
+  stdout?.on('error', guard)
+  stderr?.on('error', guard)
+}
+
+// TODO: once we refactored eventa to support window-namespaced contexts,
+// we can remove the setMaxListeners call below since eventa will be able to dispatch and
+// manage events within eventa's context system.
+ipcMain.setMaxListeners(100)
+
+installStreamErrorGuards()
+setElectronMainDirname(dirname(fileURLToPath(import.meta.url)))
+setGlobalFormat(Format.Pretty)
+setGlobalLogLevel(LogLevel.Log)
+setupDebugger()
+
+const log = useLogg('main').useGlobalConfig()
+const forceHighPerformanceGpu = env.AIRI_FORCE_HIGH_PERFORMANCE_GPU === '1'
+
+if (isLinux) {
+  app.commandLine.appendSwitch('enable-features', 'SharedArrayBuffer')
+  app.commandLine.appendSwitch('enable-unsafe-webgpu')
+  app.commandLine.appendSwitch('enable-features', 'Vulkan')
+
+  if (env.XDG_SESSION_TYPE === 'wayland') {
+    app.commandLine.appendSwitch('enable-features', 'GlobalShortcutsPortal')
+    app.commandLine.appendSwitch('enable-features', 'UseOzonePlatform')
+    app.commandLine.appendSwitch('enable-features', 'WaylandWindowDecorations')
+  }
+}
+
+if (forceHighPerformanceGpu) {
+  // NOTICE: These switches can materially change GPU selection, power draw, and
+  // driver compatibility. Keep them opt-in so default desktop behavior stays
+  // close to upstream unless the local launcher explicitly asks for them.
+  app.commandLine.appendSwitch('force-high-performance-gpu')
+  app.commandLine.appendSwitch('enable-gpu-rasterization')
+  app.commandLine.appendSwitch('ignore-gpu-blocklist')
+  console.log('[AIRI] High-performance GPU overrides enabled via AIRI_FORCE_HIGH_PERFORMANCE_GPU=1')
+}
+
+app.dock?.setIcon(icon)
+electronApp.setAppUserModelId('ai.moeru.airi')
+
+initScreenCaptureForMain()
+
+app.whenReady().then(async () => {
+  // NOTICE: Deepgram and Qwen Portal APIs do not send CORS headers for browser-origin requests
+  // authenticated with project API keys or OAuth tokens. Since the renderer is a
+  // Chromium context, we inject permissive CORS response headers at the Electron
+  // session level for these specific domains. This avoids needing a dedicated proxy backend.
+  session.defaultSession.webRequest.onHeadersReceived(
+    {
+      urls: [
+        'https://api.deepgram.com/*',
+        'https://chat.qwen.ai/*',
+        'https://portal.qwen.ai/*',
+      ],
+    },
+    (details, callback) => {
+      const headers = { ...details.responseHeaders }
+      headers['access-control-allow-origin'] = ['*']
+      headers['access-control-allow-headers'] = ['Authorization, Content-Type, x-request-id']
+      headers['access-control-allow-methods'] = ['GET, POST, OPTIONS']
+
+      // NOTICE: Deepgram returns 401/405 for preflight OPTIONS requests.
+      // The browser requires a 2xx status on the preflight response in addition
+      // to the CORS headers, so we force 200 OK for OPTIONS.
+      if (details.method === 'OPTIONS') {
+        callback({ responseHeaders: headers, statusLine: 'HTTP/1.1 200 OK' })
+        return
+      }
+
+      callback({ responseHeaders: headers })
+    },
+  )
+
+  injeca.setLogger(createLoggLogger(useLogg('injeca').useGlobalConfig()))
+
+  const appConfig = injeca.provide('configs:app', () => createGlobalAppConfig())
+  const electronApp = injeca.provide('host:electron:app', () => app)
+  const autoUpdater = injeca.provide('services:auto-updater', () => setupAutoUpdater())
+
+  const i18n = injeca.provide('libs:i18n', {
+    dependsOn: { appConfig },
+    build: ({ dependsOn }) => createI18n({ messages, locale: dependsOn.appConfig.get()?.language }),
+  })
+
+  const serverChannel = injeca.provide('modules:channel-server', {
+    dependsOn: { app: electronApp, lifecycle },
+    build: async ({ dependsOn }) => setupServerChannel(dependsOn),
+  })
+
+  const mcpStdioManager = injeca.provide('modules:mcp-stdio-manager', {
+    build: async () => setupMcpStdioManager(),
+  })
+
+  const pluginHost = injeca.provide('modules:plugin-host', {
+    dependsOn: { serverChannel },
+    build: () => setupPluginHost(),
+  })
+
+  const beatSync = injeca.provide('windows:beat-sync', () => setupBeatSync())
+  const devtoolsMarkdownStressWindow = injeca.provide('windows:devtools:markdown-stress', () => setupDevtoolsWindow())
+
+  const onboardingWindowManager = injeca.provide('windows:onboarding', {
+    dependsOn: { serverChannel, i18n },
+    build: ({ dependsOn }) => setupOnboardingWindowManager(dependsOn),
+  })
+  const noticeWindow = injeca.provide('windows:notice', {
+    dependsOn: { i18n, serverChannel },
+    build: ({ dependsOn }) => setupNoticeWindowManager(dependsOn),
+  })
+
+  const widgetsManager = injeca.provide('windows:widgets', {
+    dependsOn: { serverChannel, i18n },
+    build: ({ dependsOn }) => setupWidgetsWindowManager(dependsOn),
+  })
+
+  const aboutWindow = injeca.provide('windows:about', {
+    dependsOn: { autoUpdater, i18n, serverChannel },
+    build: ({ dependsOn }) => setupAboutWindowReusable(dependsOn),
+  })
+
+  const chatWindow = injeca.provide('windows:chat', {
+    dependsOn: { widgetsManager, serverChannel, mcpStdioManager, i18n },
+    build: ({ dependsOn }) => setupChatWindowReusableFunc(dependsOn),
+  })
+
+  const settingsWindow = injeca.provide('windows:settings', {
+    dependsOn: { widgetsManager, beatSync, autoUpdater, devtoolsMarkdownStressWindow, serverChannel, mcpStdioManager, i18n },
+    build: async ({ dependsOn }) => setupSettingsWindowReusableFunc(dependsOn),
+  })
+
+  const mainWindow = injeca.provide('windows:main', {
+    dependsOn: { settingsWindow, chatWindow, widgetsManager, noticeWindow, beatSync, autoUpdater, serverChannel, mcpStdioManager, i18n, onboardingWindowManager, appConfig },
+    build: async ({ dependsOn }) => setupMainWindow(dependsOn),
+  })
+
+  const captionWindow = injeca.provide('windows:caption', {
+    dependsOn: { mainWindow, serverChannel, i18n, appConfig },
+    build: async ({ dependsOn }) => setupCaptionWindowManager(dependsOn),
+  })
+
+  const tray = injeca.provide('app:tray', {
+    dependsOn: { mainWindow, settingsWindow, captionWindow, widgetsWindow: widgetsManager, serverChannel, beatSyncBgWindow: beatSync, aboutWindow, i18n, appConfig },
+    build: async ({ dependsOn }) => {
+      const configHelper = dependsOn.appConfig
+      return setupTray({
+        ...dependsOn,
+        getConfig: () => configHelper.get(),
+        updateConfig: config => configHelper.update(config),
+      })
+    },
+  })
+
+  injeca.invoke({
+    dependsOn: { mainWindow, tray, serverChannel, pluginHost, mcpStdioManager, onboardingWindow: onboardingWindowManager, appConfig, i18n, captionWindow },
+    callback: (deps) => {
+      const context = createContext(ipcMain).context
+      createServerChannelService({ serverChannel: deps.serverChannel })
+      createMcpServersService({ context, manager: deps.mcpStdioManager })
+      createI18nService({ context, window: deps.mainWindow, i18n: deps.i18n })
+      createMicToggleService({ context, window: deps.mainWindow })
+      createVisionService({ context })
+      const sensorsServicePromise = createSensorsService({ context })
+      defineInvokeHandler(context, electronCaptionToggleVisibility, async () => {
+        console.log('[@proj-airi/stage-tamagotchi] [Main] Caption visibility toggle triggered via Control Island')
+        await deps.captionWindow.toggleVisibility()
+      })
+      defineInvokeHandler(context, electronCaptionSyncDocking, async (dock) => {
+        console.log('[@proj-airi/stage-tamagotchi] [Main] Caption docking sync triggered via Control Island:', dock)
+        await deps.captionWindow.triggerMove(dock)
+      })
+
+      const restoreCaption = () => {
+        // Auto-restore caption window if enabled in config
+        if (deps.appConfig.get()?.windows?.find((w: any) => w.tag === 'caption')?.enabled) {
+          deps.captionWindow.toggleVisibility()
+        }
+      }
+
+      if (deps.mainWindow.isVisible()) {
+        restoreCaption()
+      }
+      else {
+        deps.mainWindow.once('ready-to-show', restoreCaption)
+      }
+
+      import('./libs/bootkit/lifecycle').then((m) => {
+        m.onAppBeforeQuit(async () => {
+          console.log('[@proj-airi/stage-tamagotchi] App is quitting, flushing all configs...')
+          const sensorsService = await sensorsServicePromise
+          sensorsService.stop()
+          flushAllConfigs()
+        })
+      })
+
+      ipcMain.on('provider-validation-result', (_, data: { providerId: string, valid: boolean, reason: string, config: any }) => {
+        if (data.valid)
+          return
+
+        const status = 'FAIL'
+        const color = '\x1B[31m'
+        const reset = '\x1B[0m'
+        console.log(`${color}[Provider Validation]${reset} [${data.providerId}] ${status}`)
+        if (!data.valid) {
+          console.log(`  └─ Reason: ${data.reason}`)
+        }
+        if (data.config && (data.valid || !data.reason?.includes('required'))) {
+          console.log(`  └─ Config: ${JSON.stringify(data.config)}`)
+        }
+      })
+
+      ipcMain.on('llm-raw-output', (_, data: { type: 'delta' | 'full', text: string, sessionId: string }) => {
+        const reset = '\x1B[0m'
+        const cyan = '\x1B[36m'
+        // const yellow = '\x1B[33m'
+        if (data.type === 'delta') {
+          /*
+          // Log deltas in yellow, but only if they are not just whitespace (too noisy otherwise)
+          if (data.text.trim()) {
+            console.log(`${yellow}[LLM Delta]${reset} ${data.text}`)
+          }
+          */
+        }
+        else {
+          console.log(`${cyan}[LLM Final Output]${reset} Session: ${data.sessionId}`)
+          console.log(`----------------------------------------`)
+          console.log(data.text)
+          console.log(`----------------------------------------`)
+        }
+      })
+    },
+  })
+
+  injeca.start().catch(err => console.error(err))
+
+  emitAppReady()
+  openDebugger()
+
+  app.on('browser-window-created', (_, window) => optimizer.watchWindowShortcuts(window))
+}).catch((err) => {
+  log.withError(err).error('Error during app initialization')
+})
+
+app.on('window-all-closed', () => {
+  emitAppWindowAllClosed()
+  if (platform !== 'darwin') {
+    app.quit()
+  }
+})
+
+let isQuitting = false
+app.on('before-quit', async (event) => {
+  if (isQuitting)
+    return
+
+  event.preventDefault()
+  isQuitting = true
+
+  console.log('[@proj-airi/stage-tamagotchi] Shutdown sequence started...')
+
+  try {
+    // NOTICE: We await the initialization-level hooks and the DI container stop
+    // sequence to ensure all services have a chance to flush state or close handles.
+    await emitAppBeforeQuit()
+    await injeca.stop()
+    cleanupMicToggleShortcut()
+    console.log('[@proj-airi/stage-tamagotchi] Shutdown complete. Quitting...')
+  }
+  catch (err) {
+    console.error('[@proj-airi/stage-tamagotchi] Error during shutdown sequence:', err)
+  }
+  finally {
+    app.quit()
+  }
+})
+
+// NOTICE: Handle termination signals to ensure Electron's quit sequence is triggered
+// even when the app is started from a terminal that is subsequently closed.
+process.on('SIGINT', () => app.quit())
+process.on('SIGTERM', () => app.quit())
+process.on('SIGHUP', () => app.quit())
