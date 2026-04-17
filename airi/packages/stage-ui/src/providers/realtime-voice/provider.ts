@@ -216,6 +216,22 @@ export class RealtimeVoiceProvider {
   }
 
   /**
+   * Start recording - alias for start() but explicitly for recording sessions
+   * Called by VoiceSessionController when mic is enabled
+   */
+  async startRecording(): Promise<void> {
+    await this.start()
+  }
+
+  /**
+   * Stop recording - alias for stop() but explicitly for recording sessions
+   * Called by VoiceSessionController when mic is disabled
+   */
+  async stopRecording(): Promise<void> {
+    await this.stop()
+  }
+
+  /**
    * Stop audio capture and streaming
    */
   async stop(): Promise<void> {

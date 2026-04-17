@@ -14,6 +14,7 @@ import { routes } from 'vue-router/auto-routes'
 import App from './App.vue'
 
 import { i18n } from './modules/i18n'
+import { initializeVoiceSession } from '@proj-airi/stage-ui/libs/voice'
 
 import './modules/posthog'
 import '@unocss/reset/tailwind.css'
@@ -53,3 +54,8 @@ createApp(App)
   .use(i18n)
   .use(Tres)
   .mount('#app')
+
+// Initialize voice session integration after app is mounted
+initializeVoiceSession().catch((err) => {
+  console.error('[Main] Failed to initialize voice session:', err)
+})
