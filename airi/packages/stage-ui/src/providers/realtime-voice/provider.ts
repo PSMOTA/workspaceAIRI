@@ -145,12 +145,12 @@ export class RealtimeVoiceProvider {
         this.handleError(error)
       })
 
-      this.transport.on('chunk-sent', (chunkSize, totalBytes) => {
+      this.transport.on('message-sent', (messageType, totalSent) => {
         this.totalChunksSent++
-        this.totalBytesSent = totalBytes
+        this.totalBytesSent = totalSent * 2 // Approximate bytes
         this.updateState({
           chunksSent: this.totalChunksSent,
-          bytesSent: totalBytes,
+          bytesSent: totalSent * 2,
         })
       })
 
@@ -202,15 +202,11 @@ export class RealtimeVoiceProvider {
 
       console.log('[RealtimeVoice] Audio capture started successfully')
 
-      // Send initial handshake if connected
+      // Send start recording message to begin session
       if (this.transport?.isConnected()) {
-        this.transport.sendJSON({
-          type: 'handshake',
-          sampleRate: this.config.sampleRate,
-          channels: this.config.channelCount,
-          format: 'pcm16',
-          timestamp: Date.now(),
-        })
+        console.log('[RealtimeVoice] Sending input_audio_buffer.start...')
+        await this.transport.startRecording()
+        this.transport.setRecording(true)
       }
     } catch (error) {
       const err = error instanceof Error ? error : new Error(String(error))
@@ -293,9 +289,9 @@ export class RealtimeVoiceProvider {
 
     // Send chunk via WebSocket if transport is available and connected
     if (this.transport && this.transport.isConnected()) {
-      const sent = this.transport.sendChunk(chunk)
+      const sent = this.transport.sendAudioChunk(chunk)
       if (!sent) {
-        console.warn('[RealtimeVoice] Failed to send chunk via WebSocket')
+        console.warn('[RealtimeVoice] Failed to send audio chunk via WebSocket')
       }
     } else if (this.config.enableTransport && this.config.websocketUrl) {
       // Log warning if transport is enabled but not connected
@@ -421,5 +417,40 @@ export class RealtimeVoiceProvider {
       return false
     }
     return this.transport.sendJSON(data)
+  }
+
+  /**
+   * Commit the current audio buffer and request a response from llama.cpp
+   * Call this when the user stops speaking (VAD detection or manual trigger)
+   * 
+   * Sends:
+   *   { "type": "input_audio_buffer.commit" }
+   *   { "type": "response.create" }
+   */
+  async commitAndGetResponse(): Promise<boolean> {
+    if (!this.transport || !this.transport.isConnected()) {
+      console.warn('[RealtimeVoice] Cannot commit: transport not connected')
+      return false
+    }
+
+    console.log('[RealtimeVoice] Committing audio buffer and requesting response...')
+    this.transport.setRecording(false)
+
+    const success = await this.transport.commitAndRequestResponse()
+    
+    if (success) {
+      console.log('[RealtimeVoice] Response requested successfully')
+    } else {
+      console.error('[RealtimeVoice] Failed to request response')
+    }
+
+    return success
+  }
+
+  /**
+   * Check if currently recording (sending audio to server)
+   */
+  getIsRecording(): boolean {
+    return this.transport?.isRecording() ?? false
   }
 }

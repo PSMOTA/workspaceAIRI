@@ -1,7 +1,7 @@
 import type { RealtimeVoiceChunk } from './types'
 
 /**
- * WebSocket Transport Configuration
+ * WebSocket Transport Configuration for llama.cpp realtime protocol
  */
 export interface WebSocketTransportConfig {
   /** WebSocket server URL (e.g., ws://localhost:8080/audio) */
@@ -19,12 +19,40 @@ export interface WebSocketTransportConfig {
 }
 
 /**
+ * llama.cpp realtime protocol message types
+ */
+export type LlamaCppMessageType =
+  | 'input_audio_buffer.start'
+  | 'input_audio_buffer.append'
+  | 'input_audio_buffer.commit'
+  | 'response.create'
+  | 'ping'
+  | 'pong'
+
+/**
+ * Base message structure for llama.cpp realtime protocol
+ */
+export interface LlamaCppMessage {
+  type: LlamaCppMessageType
+  [key: string]: any
+}
+
+/**
+ * Audio buffer append message
+ */
+export interface AudioAppendMessage extends LlamaCppMessage {
+  type: 'input_audio_buffer.append'
+  audio: string // base64 encoded PCM16
+}
+
+/**
  * Transport State
  */
 export interface TransportState {
   isConnected: boolean
   isConnecting: boolean
-  chunksSent: number
+  isRecording: boolean
+  messagesSent: number
   bytesSent: number
   lastError: string | null
   reconnectAttempts: number
@@ -33,25 +61,53 @@ export interface TransportState {
 /**
  * Events that can be emitted by the transport
  */
-export type TransportEvent = 'connected' | 'disconnected' | 'error' | 'chunk-sent' | 'state-change'
+export type TransportEvent = 
+  | 'connected' 
+  | 'disconnected' 
+  | 'error' 
+  | 'message-sent' 
+  | 'state-change'
+  | 'server-response'
 
 export interface TransportEventHandler {
   (event: 'connected'): void
   (event: 'disconnected', wasClean: boolean, code?: number, reason?: string): void
   (event: 'error', error: Error): void
-  (event: 'chunk-sent', chunkSize: number, totalSent: number): void
+  (event: 'message-sent', messageType: string, totalSent: number): void
   (event: 'state-change', state: TransportState): void
+  (event: 'server-response', message: any): void
 }
 
 /**
- * WebSocket Transport for streaming audio chunks to llama.cpp
+ * Convert Int16Array (PCM16) to base64 string
+ */
+function pcm16ToBase64(pcmData: Int16Array): string {
+  // Convert Int16Array to Uint8Array
+  const uint8Data = new Uint8Array(pcmData.buffer)
+  
+  // Convert to binary string
+  let binary = ''
+  for (let i = 0; i < uint8Data.length; i++) {
+    binary += String.fromCharCode(uint8Data[i])
+  }
+  
+  // Encode to base64
+  return btoa(binary)
+}
+
+/**
+ * WebSocket Transport for llama.cpp realtime protocol
  *
- * Handles:
- * - WebSocket connection management
- * - Automatic reconnection with exponential backoff
- * - Chunk serialization and transmission
- * - Connection state tracking
- * - Ping/pong keepalive
+ * Implements the llama.cpp realtime message protocol:
+ * - Sends JSON messages over WebSocket (not binary)
+ * - Audio chunks are base64-encoded PCM16
+ * - Manages recording session lifecycle
+ *
+ * Message flow:
+ * 1. Start recording: { "type": "input_audio_buffer.start" }
+ * 2. Streaming audio: { "type": "input_audio_buffer.append", "audio": "<base64>" }
+ * 3. End of speech: { "type": "input_audio_buffer.commit" }
+ * 4. Request response: { "type": "response.create" }
  */
 export class WebSocketTransport {
   private config: Required<WebSocketTransportConfig>
@@ -59,7 +115,8 @@ export class WebSocketTransport {
   private state: TransportState = {
     isConnected: false,
     isConnecting: false,
-    chunksSent: 0,
+    isRecording: false,
+    messagesSent: 0,
     bytesSent: 0,
     lastError: null,
     reconnectAttempts: 0,
@@ -181,69 +238,128 @@ export class WebSocketTransport {
   }
 
   /**
-   * Send an audio chunk to the server
+   * Start a recording session
+   * Sends: { "type": "input_audio_buffer.start" }
    */
-  sendChunk(chunk: RealtimeVoiceChunk): boolean {
+  async startRecording(): Promise<boolean> {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      console.warn('[RealtimeVoice] Cannot send chunk: WebSocket not connected')
+      console.warn('[RealtimeVoice] Cannot start recording: WebSocket not connected')
+      return false
+    }
+
+    const message: LlamaCppMessage = {
+      type: 'input_audio_buffer.start',
+    }
+
+    return this.sendJSON(message)
+  }
+
+  /**
+   * Send an audio chunk as base64-encoded PCM16
+   * Sends: { "type": "input_audio_buffer.append", "audio": "<base64>" }
+   */
+  sendAudioChunk(chunk: RealtimeVoiceChunk): boolean {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      console.warn('[RealtimeVoice] Cannot send audio chunk: WebSocket not connected')
       return false
     }
 
     try {
-      // Send as binary data (ArrayBuffer)
-      this.ws.send(chunk.buffer)
+      // Convert PCM16 to base64
+      const base64Audio = pcm16ToBase64(chunk)
 
-      this.state.chunksSent++
-      this.state.bytesSent += chunk.length * 2 // Int16 = 2 bytes per sample
+      // Create the append message
+      const message: AudioAppendMessage = {
+        type: 'input_audio_buffer.append',
+        audio: base64Audio,
+      }
 
-      this.emit('chunk-sent', chunk.length, this.state.bytesSent)
+      const success = this.sendJSON(message)
+      
+      if (success) {
+        this.state.messagesSent++
+        this.state.bytesSent += chunk.length * 2 // Int16 = 2 bytes per sample
+        this.emit('message-sent', 'input_audio_buffer.append', this.state.messagesSent)
+      }
 
-      return true
+      return success
     } catch (error) {
       const err = error instanceof Error ? error : new Error(String(error))
-      console.error('[RealtimeVoice] Failed to send chunk:', err)
+      console.error('[RealtimeVoice] Failed to send audio chunk:', err)
       return false
     }
   }
 
   /**
-   * Send a text message (for control commands)
+   * Commit the current audio buffer and request a response
+   * Sends: 
+   *   { "type": "input_audio_buffer.commit" }
+   *   { "type": "response.create" }
    */
-  sendText(message: string): boolean {
+  async commitAndRequestResponse(): Promise<boolean> {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-      console.warn('[RealtimeVoice] Cannot send text: WebSocket not connected')
+      console.warn('[RealtimeVoice] Cannot commit: WebSocket not connected')
+      return false
+    }
+
+    // First, commit the buffer
+    const commitMessage: LlamaCppMessage = {
+      type: 'input_audio_buffer.commit',
+    }
+
+    const commitSuccess = this.sendJSON(commitMessage)
+    
+    if (!commitSuccess) {
+      return false
+    }
+
+    // Then, request a response
+    const responseMessage: LlamaCppMessage = {
+      type: 'response.create',
+    }
+
+    const responseSuccess = this.sendJSON(responseMessage)
+    
+    if (responseSuccess) {
+      this.state.messagesSent += 2
+      this.emit('message-sent', 'input_audio_buffer.commit+response.create', this.state.messagesSent)
+    }
+
+    return responseSuccess
+  }
+
+  /**
+   * Send a generic JSON message
+   */
+  sendJSON(data: Record<string, any>): boolean {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      console.warn('[RealtimeVoice] Cannot send JSON: WebSocket not connected')
       return false
     }
 
     try {
-      this.ws.send(message)
+      const jsonString = JSON.stringify(data)
+      this.ws.send(jsonString)
       return true
     } catch (error) {
-      console.error('[RealtimeVoice] Failed to send text:', error)
+      console.error('[RealtimeVoice] Failed to send JSON:', error)
       return false
     }
-  }
-
-  /**
-   * Send a JSON message
-   */
-  sendJSON(data: Record<string, any>): boolean {
-    return this.sendText(JSON.stringify(data))
   }
 
   private handleMessage(event: MessageEvent): void {
-    // Handle server responses (text or binary)
+    // Handle server responses (always JSON for llama.cpp realtime)
     if (typeof event.data === 'string') {
       try {
         const message = JSON.parse(event.data)
-        console.log('[RealtimeVoice] Received message:', message)
-        // Could emit specific events based on message type
+        console.log('[RealtimeVoice] Received server response:', message)
+        this.emit('server-response', message)
       } catch (error) {
         console.log('[RealtimeVoice] Received text:', event.data)
       }
     } else if (event.data instanceof ArrayBuffer) {
       console.log('[RealtimeVoice] Received binary data:', event.data.byteLength, 'bytes')
-      // Could emit audio response event here
+      // llama.cpp might send audio response as binary
     }
   }
 
@@ -333,5 +449,13 @@ export class WebSocketTransport {
 
   getReadyState(): number {
     return this.ws?.readyState ?? WebSocket.CLOSED
+  }
+
+  isRecording(): boolean {
+    return this.state.isRecording
+  }
+
+  setRecording(value: boolean): void {
+    this.updateState({ isRecording: value })
   }
 }
